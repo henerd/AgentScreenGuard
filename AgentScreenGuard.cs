@@ -18,6 +18,18 @@ namespace AgentScreenGuard
         [STAThread]
         static void Main(string[] args)
         {
+            if (args.Length == 1 && args[0] == "--emergency-agent")
+            {
+                EmergencyController.RunAgent();
+                return;
+            }
+            if (args.Length == 1 && args[0] == "--emergency-settings")
+            {
+                Application.EnableVisualStyles();
+                Application.SetCompatibleTextRenderingDefault(false);
+                EmergencyController.ShowSettings();
+                return;
+            }
             if (args.Length == 2 && args[0] == "--apply-update")
             {
                 string error = UpdateInstaller.Run(args[1]);
@@ -39,6 +51,8 @@ namespace AgentScreenGuard
                 {
                     using (var app = new GuardContext())
                     {
+                        try { EmergencyController.RegisterTarget(); EmergencyController.StartIfEnabled(); }
+                        catch (Exception) { /* The local tray app remains usable if remote control cannot start. */ }
                         if (args.Length == 2 && args[0] == "--updated" && Updates.IsStagingPath(args[1]) && Path.GetFileName(args[1]) == "ready")
                             File.WriteAllText(args[1], AppInfo.Version);
                         Application.Run(app);
@@ -476,7 +490,7 @@ namespace AgentScreenGuard
             SetMenuEnabled(false);
             try
             {
-                using (var dialog = new SettingsDialog(() => ConfigurePin(), ConfigureRecovery, ConfigureBackground))
+                using (var dialog = new SettingsDialog(() => ConfigurePin(), ConfigureRecovery, ConfigureBackground, ConfigureEmergency))
                     cover = ShowDialog(dialog) == DialogResult.OK;
             }
             finally { settingsOpen = false; SetMenuEnabled(true); }
@@ -515,6 +529,14 @@ namespace AgentScreenGuard
             if (IsCovered) return;
             SetMenuEnabled(false);
             try { using (var dialog = new BackgroundDialog()) ShowDialog(dialog); }
+            finally { SetMenuEnabled(true); }
+        }
+
+        void ConfigureEmergency()
+        {
+            if (IsCovered) return;
+            SetMenuEnabled(false);
+            try { using (var dialog = new EmergencyDialog()) ShowDialog(dialog); }
             finally { SetMenuEnabled(true); }
         }
 

@@ -20,6 +20,9 @@ jobs:
           $check = Start-Process ./verify/SmokeTest.exe -ArgumentList '--metadata-only' -WindowStyle Hidden -Wait -PassThru
           Get-Content ./verify/metadata-verification.log
           if ($check.ExitCode -ne 0) { throw '메타데이터 검사 실패' }
+          $emergency = Start-Process ./verify/SmokeTest.exe -ArgumentList '--emergency-only' -WindowStyle Hidden -Wait -PassThru
+          Get-Content ./verify/emergency-verification.log
+          if ($emergency.ExitCode -ne 0) { throw '비상정지 검사 실패' }
           ./verify/update-tests.ps1
       - name: 태그와 버전 일치 검사
         shell: pwsh

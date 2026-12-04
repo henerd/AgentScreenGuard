@@ -4,6 +4,7 @@ using System.IO;
 using System.Linq;
 using System.Reflection;
 using System.Runtime.InteropServices;
+using System.Text;
 using System.Windows.Forms;
 using Microsoft.Win32;
 
@@ -27,6 +28,8 @@ namespace AgentScreenGuard
 
         static void Run(string[] args)
         {
+            if (args.Contains("--emergency-fixture")) { System.Threading.Thread.Sleep(60000); return; }
+            if (args.Contains("--emergency-only")) { Log = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "emergency-verification.log"); CheckEmergency(); return; }
             if (args.Length == 2 && args[0] == "--update-install")
             {
                 string error = UpdateInstaller.Run(args[1]);
@@ -452,6 +455,7 @@ namespace AgentScreenGuard
             }
             using (var setup = new PinDialog(null)) RenderForm(setup, "Setup");
             using (var settings = new SettingsDialog(() => { }, () => { }, () => { })) RenderForm(settings, "Settings");
+            using (var emergency = new EmergencyDialog()) RenderForm(emergency, "Emergency");
         }
 
         static void RenderForm(Form form, string name)
@@ -503,6 +507,8 @@ namespace AgentScreenGuard
                         Record("배경 창 닫은 후 설정 유지", settings.Visible && IsWindowVisible(settings.Handle));
                         var tray = (NotifyIcon)typeof(GuardContext).GetField("tray", BindingFlags.Instance | BindingFlags.NonPublic).GetValue(app);
                         Record("중첩 창 닫아도 설정 중 종료 방지 유지", !tray.ContextMenuStrip.Items[3].Enabled);
+                        stage = 4;
+                        settings.Controls.OfType<Button>().Single(button => button.Text == "휴대폰 비상정지 · 텔레그램").PerformClick();
                         settings.Controls.OfType<Button>().Single(button => button.Text == "지금 잠그기").PerformClick();
                     }
                     else if (stage == 2)
@@ -512,10 +518,71 @@ namespace AgentScreenGuard
                         stage = 3;
                         background.Close();
                     }
+                    else if (stage == 4)
+                    {
+                        var emergency = Application.OpenForms.Cast<Form>().OfType<EmergencyDialog>().Single();
+                        Record("휴대폰 비상정지 설정 진입과 소유 창 연결", emergency.Visible && IsWindowVisible(emergency.Handle) && emergency.Owner == settings);
+                        stage = 5;
+                        emergency.Close();
+                    }
                 };
                 timer.Start();
                 Application.Run(app);
             }
+        }
+
+        static void CheckEmergency()
+        {
+            File.WriteAllText(Log, "");
+            DateTime now = DateTime.UtcNow;
+            long unix = (long)(now - new DateTime(1970, 1, 1)).TotalSeconds;
+            var settings = new EmergencySettings { Enabled = true, Token = "TEST_TOKEN_LOCAL_ONLY", PairHash = EmergencyCommands.Hash("12345678"), PairExpiresUtcTicks = now.AddMinutes(10).Ticks };
+            var message = new TelegramMessage { date = unix, text = "/pair 00000000", from = new TelegramUser { id = 42 }, chat = new TelegramChat { id = 42, type = "private" } };
+            Record("잘못된 연결 코드 거부", EmergencyCommands.Accept(message, settings, unix, now) == null && settings.OwnerId == 0);
+            message.text = "/pair 12345678";
+            Record("일회용 코드로 소유자 연결", EmergencyCommands.Accept(message, settings, unix, now) == "paired" && settings.OwnerId == 42 && settings.PairHash == null);
+            message.text = "/stop";
+            Record("소유자 종료 명령 허용", EmergencyCommands.Accept(message, settings, unix, now) == "stop");
+            message.from.id = message.chat.id = 43;
+            Record("다른 계정 종료 명령 거부", EmergencyCommands.Accept(message, settings, unix, now) == null);
+            message.from.id = message.chat.id = 42;
+            message.chat.type = "group";
+            Record("그룹 명령 거부", EmergencyCommands.Accept(message, settings, unix, now) == null);
+            message.chat.type = "private";
+            message.date = unix - 91;
+            Record("지연된 종료 명령 거부", EmergencyCommands.Accept(message, settings, unix - 1000, now) == null);
+            message.date = unix;
+            message.from.is_bot = true;
+            Record("봇이 보낸 종료 명령 거부", EmergencyCommands.Accept(message, settings, unix, now) == null);
+            message.from.is_bot = false;
+            settings.OwnerId = 0;
+            settings.PairHash = EmergencyCommands.Hash("12345678");
+            settings.PairExpiresUtcTicks = now.AddSeconds(-1).Ticks;
+            message.text = "/pair 12345678";
+            Record("만료된 연결 코드 거부", EmergencyCommands.Accept(message, settings, unix, now) == null);
+            settings.PairExpiresUtcTicks = now.AddMinutes(10).Ticks;
+            settings.PairAttempts = 5;
+            Record("연결 시도 횟수 제한", EmergencyCommands.Accept(message, settings, unix, now) == null);
+            string folder = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "test-data", "emergency-" + Guid.NewGuid().ToString("N"));
+            var store = new EmergencyStore(folder);
+            store.Update(delegate(EmergencySettings saved) { saved.Enabled = true; saved.Token = "TEST_TOKEN_LOCAL_ONLY"; saved.OwnerId = 42; saved.LastUpdateId = 123; });
+            Record("토큰 암호화 저장과 소유자 보존", store.Read().OwnerId == 42 && store.Read().LastUpdateId == 123 && !Encoding.UTF8.GetString(File.ReadAllBytes(Path.Combine(folder, "emergency.dat"))).Contains("TEST_TOKEN_LOCAL_ONLY"));
+            using (var child = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(Application.ExecutablePath, "--emergency-fixture") { UseShellExecute = false, CreateNoWindow = true, WindowStyle = System.Diagnostics.ProcessWindowStyle.Hidden }))
+            {
+                try
+                {
+                    var target = new EmergencyTarget { ProcessId = child.Id, SessionId = child.SessionId, StartUtcTicks = child.StartTime.ToUniversalTime().Ticks, ExecutablePath = Application.ExecutablePath };
+                    Record("다른 실행 파일 종료 거부", !EmergencyController.StopTarget(target, Path.Combine(folder, "Other.exe")) && !child.HasExited);
+                    target.StartUtcTicks++;
+                    Record("재사용된 PID 종료 거부", !EmergencyController.StopTarget(target, Application.ExecutablePath) && !child.HasExited);
+                    target.StartUtcTicks--;
+                    Record("메시지 루프 없는 별도 프로세스 강제 종료", EmergencyController.StopTarget(target, Application.ExecutablePath) && child.HasExited);
+                    Record("종료 재시도 안전 처리", !EmergencyController.StopTarget(target, Application.ExecutablePath));
+                }
+                finally { if (!child.HasExited) { child.Kill(); child.WaitForExit(5000); } }
+            }
+            foreach (string file in Directory.GetFiles(folder)) File.Delete(file);
+            Directory.Delete(folder);
         }
 
         static void CheckMetadata()
