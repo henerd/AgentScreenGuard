@@ -18,6 +18,12 @@ namespace AgentScreenGuard
         [STAThread]
         static void Main(string[] args)
         {
+            EmbeddedLibraries.Initialize();
+            if (args.Length == 2 && args[0] == "--enable-emergency-firewall")
+            {
+                EmergencyFirewall.Enable(args[1]);
+                return;
+            }
             if (args.Length == 1 && args[0] == "--emergency-agent")
             {
                 EmergencyController.RunAgent();
@@ -49,10 +55,10 @@ namespace AgentScreenGuard
                 Application.SetCompatibleTextRenderingDefault(false);
                 try
                 {
+                    try { EmergencyController.RegisterTarget(); EmergencyController.StartIfEnabled(); }
+                    catch (Exception) { /* Local startup remains usable if remote control cannot start. */ }
                     using (var app = new GuardContext())
                     {
-                        try { EmergencyController.RegisterTarget(); EmergencyController.StartIfEnabled(); }
-                        catch (Exception) { /* The local tray app remains usable if remote control cannot start. */ }
                         if (args.Length == 2 && args[0] == "--updated" && Updates.IsStagingPath(args[1]) && Path.GetFileName(args[1]) == "ready")
                             File.WriteAllText(args[1], AppInfo.Version);
                         Application.Run(app);

@@ -59,7 +59,7 @@ namespace AgentScreenGuard
             var pin = AddButton("PIN 변경", 24, 224, 226);
             var restore = AddButton("복구 코드 발급 / 재발급", 268, 224, 228);
             var picture = AddButton("잠금 화면 배경 변경", 24, 278, 472);
-            var phone = AddButton("휴대폰 비상정지 · 텔레그램", 24, 332, 472);
+            var phone = AddButton("휴대폰 비상정지 · Android", 24, 332, 472);
             var cover = AddButton("지금 잠그기", 268, 410, 136);
             var close = AddButton("닫기", 414, 410, 82);
             pin.Click += delegate { changePin(); };

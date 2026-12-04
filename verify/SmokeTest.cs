@@ -21,6 +21,7 @@ namespace AgentScreenGuard
         [STAThread]
         static void Main(string[] args)
         {
+            EmbeddedLibraries.Initialize();
             Application.SetUnhandledExceptionMode(UnhandledExceptionMode.ThrowException);
             try { Run(args); }
             catch (Exception error) { File.AppendAllText(Log, "FAIL: " + error + "\r\n"); Environment.ExitCode = 1; }
@@ -508,7 +509,7 @@ namespace AgentScreenGuard
                         var tray = (NotifyIcon)typeof(GuardContext).GetField("tray", BindingFlags.Instance | BindingFlags.NonPublic).GetValue(app);
                         Record("중첩 창 닫아도 설정 중 종료 방지 유지", !tray.ContextMenuStrip.Items[3].Enabled);
                         stage = 4;
-                        settings.Controls.OfType<Button>().Single(button => button.Text == "휴대폰 비상정지 · 텔레그램").PerformClick();
+                        settings.Controls.OfType<Button>().Single(button => button.Text == "휴대폰 비상정지 · Android").PerformClick();
                         settings.Controls.OfType<Button>().Single(button => button.Text == "지금 잠그기").PerformClick();
                     }
                     else if (stage == 2)
@@ -535,38 +536,24 @@ namespace AgentScreenGuard
         {
             File.WriteAllText(Log, "");
             DateTime now = DateTime.UtcNow;
-            long unix = (long)(now - new DateTime(1970, 1, 1)).TotalSeconds;
-            var settings = new EmergencySettings { Enabled = true, Token = "TEST_TOKEN_LOCAL_ONLY", PairHash = EmergencyCommands.Hash("12345678"), PairExpiresUtcTicks = now.AddMinutes(10).Ticks };
-            var message = new TelegramMessage { date = unix, text = "/pair 00000000", from = new TelegramUser { id = 42 }, chat = new TelegramChat { id = 42, type = "private" } };
-            Record("잘못된 연결 코드 거부", EmergencyCommands.Accept(message, settings, unix, now) == null && settings.OwnerId == 0);
-            message.text = "/pair 12345678";
-            Record("일회용 코드로 소유자 연결", EmergencyCommands.Accept(message, settings, unix, now) == "paired" && settings.OwnerId == 42 && settings.PairHash == null);
-            message.text = "/stop";
-            Record("소유자 종료 명령 허용", EmergencyCommands.Accept(message, settings, unix, now) == "stop");
-            message.from.id = message.chat.id = 43;
-            Record("다른 계정 종료 명령 거부", EmergencyCommands.Accept(message, settings, unix, now) == null);
-            message.from.id = message.chat.id = 42;
-            message.chat.type = "group";
-            Record("그룹 명령 거부", EmergencyCommands.Accept(message, settings, unix, now) == null);
-            message.chat.type = "private";
-            message.date = unix - 91;
-            Record("지연된 종료 명령 거부", EmergencyCommands.Accept(message, settings, unix - 1000, now) == null);
-            message.date = unix;
-            message.from.is_bot = true;
-            Record("봇이 보낸 종료 명령 거부", EmergencyCommands.Accept(message, settings, unix, now) == null);
-            message.from.is_bot = false;
-            settings.OwnerId = 0;
-            settings.PairHash = EmergencyCommands.Hash("12345678");
+            var settings = new EmergencySettings { Enabled = true, PairHash = PhoneAuthentication.Hash("12345678"), PairExpiresUtcTicks = now.AddMinutes(10).Ticks };
+            Record("잘못된 연결 코드 거부", PhoneAuthentication.Pair(settings, "00000000", now) == null);
+            string session = PhoneAuthentication.Pair(settings, "12345678", now);
+            Record("일회용 코드와 휴대폰 인증키 발급", session != null && PhoneAuthentication.Authorized(settings, session) && settings.PairHash == null);
+            Record("연결 코드 재사용 거부", PhoneAuthentication.Pair(settings, "12345678", now) == null);
+            Record("잘못된 인증키 거부", !PhoneAuthentication.Authorized(settings, "wrong"));
+            settings.PairHash = PhoneAuthentication.Hash("12345678");
             settings.PairExpiresUtcTicks = now.AddSeconds(-1).Ticks;
-            message.text = "/pair 12345678";
-            Record("만료된 연결 코드 거부", EmergencyCommands.Accept(message, settings, unix, now) == null);
+            Record("만료된 연결 코드 거부", PhoneAuthentication.Pair(settings, "12345678", now) == null);
             settings.PairExpiresUtcTicks = now.AddMinutes(10).Ticks;
             settings.PairAttempts = 5;
-            Record("연결 시도 횟수 제한", EmergencyCommands.Accept(message, settings, unix, now) == null);
+            Record("연결 시도 횟수 제한", PhoneAuthentication.Pair(settings, "12345678", now) == null);
+            Record("공인 주소 제외와 Wi-Fi 대역 제한", !PhoneNetwork.Private(System.Net.IPAddress.Parse("175.10.0.51")) && PhoneNetwork.Private(System.Net.IPAddress.Parse("192.168.0.208")) && !PhoneNetwork.SameSubnet(System.Net.IPAddress.Parse("192.168.1.2"), "192.168.0.208", "255.255.255.0"));
             string folder = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "test-data", "emergency-" + Guid.NewGuid().ToString("N"));
             var store = new EmergencyStore(folder);
-            store.Update(delegate(EmergencySettings saved) { saved.Enabled = true; saved.Token = "TEST_TOKEN_LOCAL_ONLY"; saved.OwnerId = 42; saved.LastUpdateId = 123; });
-            Record("토큰 암호화 저장과 소유자 보존", store.Read().OwnerId == 42 && store.Read().LastUpdateId == 123 && !Encoding.UTF8.GetString(File.ReadAllBytes(Path.Combine(folder, "emergency.dat"))).Contains("TEST_TOKEN_LOCAL_ONLY"));
+            store.Update(delegate(EmergencySettings saved) { saved.Enabled = true; saved.Address = "127.0.0.1"; saved.SubnetMask = "255.0.0.0"; saved.Port = 0; saved.SessionHash = settings.SessionHash; saved.PairHash = PhoneAuthentication.Hash("12345678"); saved.PairExpiresUtcTicks = now.AddMinutes(10).Ticks; });
+            Record("인증 설정 암호화 저장", store.Read().SessionHash == settings.SessionHash && !Encoding.UTF8.GetString(File.ReadAllBytes(Path.Combine(folder, "emergency.dat"))).Contains(settings.SessionHash));
+            CheckPhoneProtocol(store);
             using (var child = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(Application.ExecutablePath, "--emergency-fixture") { UseShellExecute = false, CreateNoWindow = true, WindowStyle = System.Diagnostics.ProcessWindowStyle.Hidden }))
             {
                 try
@@ -583,6 +570,73 @@ namespace AgentScreenGuard
             }
             foreach (string file in Directory.GetFiles(folder)) File.Delete(file);
             Directory.Delete(folder);
+        }
+
+        static void CheckPhoneProtocol(EmergencyStore store)
+        {
+            int stops = 0;
+            var server = new PhoneEmergencyServer(store, delegate(bool stop) { if (stop) stops++; return stop ? "stopped" : "running"; });
+            using (var cancellation = new System.Threading.CancellationTokenSource())
+            using (var certificate = PhoneCertificate.Load(store))
+            {
+                string fingerprint = PhoneCertificate.Fingerprint(certificate);
+                using (var qr = PhonePairingQr.Create(new EmergencySettings { Address = "192.168.0.208", Port = 28643 }, fingerprint, "12345678"))
+                {
+                    Record("내장 QR 라이브러리와 연결 QR 생성", qr.Width >= 100 && qr.Width == qr.Height);
+                    qr.Save(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "preview-EmergencyQr.png"));
+                }
+                var task = System.Threading.Tasks.Task.Run(() => server.Run(cancellation.Token));
+                try
+                {
+                    var deadline = DateTime.UtcNow.AddSeconds(8);
+                    while (server.ListeningPort == 0 && DateTime.UtcNow < deadline && !task.IsCompleted) System.Threading.Thread.Sleep(50);
+                    if (task.IsFaulted) task.GetAwaiter().GetResult();
+                    Record("TLS 비상정지 서버 시작", server.ListeningPort != 0);
+                    var denied = PhoneRequest(server.ListeningPort, "/stop", null, new { }, fingerprint);
+                    Record("네트워크 종료 요청 인증 필수", denied.Item1 == 401 && stops == 0);
+                    var pair = PhoneRequest(server.ListeningPort, "/pair", null, new { code = "12345678" }, fingerprint);
+                    string token = pair.Item2["token"] as string;
+                    Record("TLS 연결과 휴대폰 페어링", pair.Item1 == 200 && !String.IsNullOrEmpty(token));
+                    Record("휴대폰 상태 조회", PhoneRequest(server.ListeningPort, "/status", token, null, fingerprint).Item1 == 200);
+                    Record("GET 요청으로 종료 불가", PhoneRequest(server.ListeningPort, "/stop", token, null, fingerprint).Item1 == 404 && stops == 0);
+                    Record("인증된 POST 종료 요청", PhoneRequest(server.ListeningPort, "/stop", token, new { }, fingerprint).Item1 == 200 && stops == 1);
+                    bool mismatch = false;
+                    try { PhoneRequest(server.ListeningPort, "/status", token, null, new string('0', 64)); }
+                    catch (System.Net.WebException) { mismatch = true; }
+                    Record("다른 PC 인증서 거부", mismatch);
+                    store.Update(delegate(EmergencySettings settings) { settings.SessionHash = null; });
+                    Record("연결 해제 후 이전 인증키 거부", PhoneRequest(server.ListeningPort, "/stop", token, new { }, fingerprint).Item1 == 401 && stops == 1);
+                }
+                finally { cancellation.Cancel(); if (!task.Wait(8000)) throw new Exception("비상정지 서버 종료 시간 초과"); }
+            }
+        }
+
+        static Tuple<int, System.Collections.Generic.Dictionary<string, object>> PhoneRequest(int port, string path, string token, object payload, string fingerprint)
+        {
+            System.Net.ServicePointManager.SecurityProtocol |= System.Net.SecurityProtocolType.Tls12;
+            var request = (System.Net.HttpWebRequest)System.Net.WebRequest.Create("https://127.0.0.1:" + port + path);
+            request.Proxy = null;
+            request.Timeout = request.ReadWriteTimeout = 8000;
+            request.KeepAlive = false;
+            request.ServerCertificateValidationCallback = delegate(object sender, System.Security.Cryptography.X509Certificates.X509Certificate certificate, System.Security.Cryptography.X509Certificates.X509Chain chain, System.Net.Security.SslPolicyErrors errors)
+            {
+                using (var copy = new System.Security.Cryptography.X509Certificates.X509Certificate2(certificate)) return PhoneCertificate.Fingerprint(copy) == fingerprint;
+            };
+            if (token != null) request.Headers["Authorization"] = "Bearer " + token;
+            var serializer = new System.Web.Script.Serialization.JavaScriptSerializer();
+            if (payload != null)
+            {
+                request.Method = "POST";
+                request.ContentType = "application/json";
+                byte[] body = Encoding.UTF8.GetBytes(serializer.Serialize(payload));
+                request.ContentLength = body.Length;
+                using (var output = request.GetRequestStream()) output.Write(body, 0, body.Length);
+            }
+            System.Net.HttpWebResponse response;
+            try { response = (System.Net.HttpWebResponse)request.GetResponse(); }
+            catch (System.Net.WebException error) { if (error.Response == null) throw; response = (System.Net.HttpWebResponse)error.Response; }
+            using (response)
+            using (var reader = new StreamReader(response.GetResponseStream())) return Tuple.Create((int)response.StatusCode, serializer.Deserialize<System.Collections.Generic.Dictionary<string, object>>(reader.ReadToEnd()));
         }
 
         static void CheckMetadata()

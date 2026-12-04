@@ -1,0 +1,38 @@
+plugins { id 'com.android.application' }
+
+android {
+    namespace 'com.henerd.screenguard.remote'
+    compileSdk 36
+    defaultConfig {
+        applicationId 'com.henerd.screenguard.remote'
+        minSdk 23
+        targetSdk 36
+        versionCode 1
+        versionName '1.0.0'
+    }
+    signingConfigs {
+        release {
+            if (System.getenv('SCREEN_GUARD_ANDROID_KEYSTORE')) {
+                storeFile file(System.getenv('SCREEN_GUARD_ANDROID_KEYSTORE'))
+                storePassword System.getenv('SCREEN_GUARD_ANDROID_STORE_PASSWORD')
+                keyAlias 'screenguard'
+                keyPassword System.getenv('SCREEN_GUARD_ANDROID_STORE_PASSWORD')
+            }
+        }
+    }
+    buildTypes {
+        release {
+            signingConfig signingConfigs.release
+            minifyEnabled false
+        }
+    }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}
+
+dependencies {
+    implementation 'com.google.android.gms:play-services-code-scanner:16.1.0'
+    testImplementation 'junit:junit:4.13.2'
+}

@@ -11,3 +11,9 @@
 pin.dat
 background.img
 복구코드*.txt
+/android/.gradle/
+/android/.kotlin/
+/android/**/build/
+/android/local.properties
+*.jks
+*.keystore
