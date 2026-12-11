@@ -16,7 +16,7 @@ namespace AgentScreenGuard
         readonly int session;
         readonly ManualResetEvent keyboardSeen = new ManualResetEvent(false), mouseSeen = new ManualResetEvent(false);
         readonly ManualResetEvent pumpSeen = new ManualResetEvent(false);
-        readonly UIntPtr probeMarker = new UIntPtr(0x5347505200000000UL | (uint)Guid.NewGuid().GetHashCode());
+        readonly UIntPtr probeMarker = InputProbe.CreateMarker();
         readonly InputKeyState keyState = new InputKeyState();
         readonly HashSet<int> mouseButtonsHeldBeforeCover = new HashSet<int>();
         Native.HookProc keyboardProc, mouseProc;
@@ -27,6 +27,8 @@ namespace AgentScreenGuard
         long lastProbe;
         int disposed;
         internal string ProbeFailure;
+        long observedMouseMarker;
+        int observedWheelCallbacks;
 
         internal InputFilter(IntPtr target, int session = 0)
         {
@@ -60,11 +62,13 @@ namespace AgentScreenGuard
         internal bool Probe(WaitHandle stop)
         {
             keyboardSeen.Reset(); mouseSeen.Reset();
+            Interlocked.Exchange(ref observedMouseMarker, 0);
+            Interlocked.Exchange(ref observedWheelCallbacks, 0);
             var inputs = new[] {
                 new InputNative.Input { Type = 1, Data = new InputNative.InputData { Keyboard = new InputNative.KeyboardInput { Key = 0x87, Flags = 2, Extra = probeMarker } } },
-                new InputNative.Input { Type = 0, Data = new InputNative.InputData { Mouse = new InputNative.MouseInput { Flags = 0x0800, Data = 1, Extra = probeMarker } } }
+                new InputNative.Input { Type = 0, Data = new InputNative.InputData { Mouse = new InputNative.MouseInput { Flags = InputProbe.WheelFlag, Data = InputProbe.WheelDelta, Extra = probeMarker } } }
             };
-            // Marked F24 release + one wheel unit, consumed by every surviving guard layer.
+            // Marked F24 release + a documented wheel detent, consumed by the active guard layer.
             // A zero-delta wheel/move may be discarded before it reaches a low-level hook.
             uint sent = InputNative.SendInput(2, inputs, Marshal.SizeOf(typeof(InputNative.Input)));
             if (sent != 2) { ProbeFailure = "SendInput=" + sent + ", error=" + Marshal.GetLastWin32Error(); return false; }
@@ -73,7 +77,13 @@ namespace AgentScreenGuard
             {
                 int remaining = Math.Max(0, 400 - (int)deadline.ElapsedMilliseconds);
                 if (WaitHandle.WaitAny(new WaitHandle[] { seen, stop }, remaining) != 0)
-                { ProbeFailure = "keyboard=" + keyboardSeen.WaitOne(0) + ", mouse=" + mouseSeen.WaitOne(0); return false; }
+                {
+                    ProbeFailure = "keyboard=" + keyboardSeen.WaitOne(0) + ", mouse=" + mouseSeen.WaitOne(0) +
+                        "; wheelCallbacks=" + Volatile.Read(ref observedWheelCallbacks) +
+                        ", mouseMarker=" + unchecked((ulong)Interlocked.Read(ref observedMouseMarker)).ToString("X16") +
+                        ", expected=" + probeMarker.ToUInt64().ToString("X8");
+                    return false;
+                }
             }
             Interlocked.Exchange(ref lastProbe, Stopwatch.GetTimestamp());
             return true;
@@ -91,8 +101,8 @@ namespace AgentScreenGuard
         bool IsProbe(IntPtr data, int offset, ManualResetEvent seen)
         {
             ulong marker = unchecked((ulong)Marshal.ReadIntPtr(data, offset).ToInt64());
-            if ((marker >> 32) != 0x53475052UL) return false;
-            if (marker == probeMarker.ToUInt64()) seen.Set();
+            if (!InputProbe.Recognized(marker)) return false;
+            if (InputProbe.Matches(marker, probeMarker)) seen.Set();
             return true;
         }
 
@@ -159,11 +169,16 @@ namespace AgentScreenGuard
         IntPtr Mouse(int code, IntPtr wParam, IntPtr lParam)
         {
             if (code < 0) return Native.CallNextHookEx(mouse, code, wParam, lParam);
-            if ((Marshal.ReadInt32(lParam, 12) & 1) != 0 && wParam.ToInt32() == 0x020A && IsProbe(lParam, 24, mouseSeen))
+            int flags = Marshal.ReadInt32(lParam, 12);
+            if ((flags & 1) != 0 && wParam.ToInt32() == 0x020A)
             {
-                return new IntPtr(1);
+                ulong extra = unchecked((ulong)Marshal.ReadIntPtr(lParam, 24).ToInt64());
+                // Transport metadata only; never record pointer positions, clicks, keys or PINs.
+                Interlocked.Exchange(ref observedMouseMarker, unchecked((long)extra));
+                Interlocked.Increment(ref observedWheelCallbacks);
+                if (IsProbe(lParam, 24, mouseSeen)) return new IntPtr(1);
             }
-            if ((Marshal.ReadInt32(lParam, 12) & 1) != 0) return IntPtr.Zero;
+            if ((flags & 1) != 0) return IntPtr.Zero;
             if (wParam.ToInt32() == 0x0200) return IntPtr.Zero;
             int releasedButton = 0;
             switch (wParam.ToInt32())

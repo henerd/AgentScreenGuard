@@ -53,6 +53,14 @@ namespace AgentScreenGuard
                 Check("오류 상태의 AI 주입 입력은 현장 PIN으로 처리하지 않음", unhealthy.Route(49, 0x0100, true, true) == KeyDisposition.Pass);
 
                 Check("Win32 INPUT x64 구조 크기", IntPtr.Size == 8 && Marshal.SizeOf(typeof(InputNative.Input)) == 40);
+                var marker = InputProbe.CreateMarker();
+                Check("훅 확인 표시는 32비트 안에 저장", marker.ToUInt64() <= UInt32.MaxValue && InputProbe.Recognized(marker.ToUInt64()));
+                Check("상위 32비트가 없어도 확인 표시 식별", InputProbe.Matches((uint)marker.ToUInt64(), marker));
+                Check("마우스 경로의 상위 포인터 비트 변화에 독립", InputProbe.Matches(0x1234567800000000UL | marker.ToUInt64(), marker));
+                Check("다른 확인 표시는 자기 응답으로 인정하지 않음", !InputProbe.Matches(marker.ToUInt64() ^ 1, marker));
+                Check("일반 입력 표시를 훅 확인으로 오인하지 않음", !InputProbe.Recognized(0) && !InputProbe.Recognized(0x534754455354UL));
+                Check("마우스 확인에 문서화된 휠 한 칸 사용", InputProbe.WheelFlag == 0x0800 && InputProbe.WheelDelta == 120);
+                CheckMouseProbeCallback(marker);
                 Check("Win32 INPUT union 위치", Marshal.OffsetOf(typeof(InputNative.Input), "Data").ToInt32() == 8);
                 Check("키보드 INPUT extraInfo 위치", Marshal.OffsetOf(typeof(InputNative.KeyboardInput), "Extra").ToInt32() == 16);
                 Check("마우스 INPUT extraInfo 위치", Marshal.OffsetOf(typeof(InputNative.MouseInput), "Extra").ToInt32() == 24);
@@ -94,6 +102,36 @@ namespace AgentScreenGuard
                 Application.DoEvents();
                 Check("새 잠금에서도 이전 PIN 메시지 무효", keys == 1);
             }
+        }
+
+        static void CheckMouseProbeCallback(UIntPtr marker)
+        {
+            // Exercise the production callback parser without constructing a filter or installing a hook.
+            var filter = (InputFilter)System.Runtime.Serialization.FormatterServices.GetUninitializedObject(typeof(InputFilter));
+            var seen = new ManualResetEvent(false);
+            var data = Marshal.AllocHGlobal(32);
+            var fields = BindingFlags.Instance | BindingFlags.NonPublic;
+            typeof(InputFilter).GetField("mouseSeen", fields).SetValue(filter, seen);
+            typeof(InputFilter).GetField("probeMarker", fields).SetValue(filter, marker);
+            var callback = typeof(InputFilter).GetMethod("Mouse", fields);
+            try
+            {
+                for (int i = 0; i < 32; i++) Marshal.WriteByte(data, i, 0);
+                Marshal.WriteInt32(data, 8, 120 << 16);
+                Marshal.WriteInt32(data, 12, 1);
+                foreach (ulong extra in new[] { marker.ToUInt64(), 0x1234567800000000UL | marker.ToUInt64() })
+                {
+                    seen.Reset();
+                    Marshal.WriteIntPtr(data, 24, new IntPtr(unchecked((long)extra)));
+                    var result = (IntPtr)callback.Invoke(filter, new object[] { 0, new IntPtr(0x020A), data });
+                    Check("마우스 콜백이 확인 응답 인식 및 소비 " + extra.ToString("X16"), result == new IntPtr(1) && seen.WaitOne(0));
+                }
+                seen.Reset();
+                Marshal.WriteIntPtr(data, 24, new IntPtr(unchecked((long)(marker.ToUInt64() ^ 1))));
+                Check("다른 마우스 확인 표시는 소비하되 자기 응답으로 인정하지 않음",
+                    (IntPtr)callback.Invoke(filter, new object[] { 0, new IntPtr(0x020A), data }) == new IntPtr(1) && !seen.WaitOne(0));
+            }
+            finally { Marshal.FreeHGlobal(data); seen.Dispose(); }
         }
     }
 }
