@@ -335,9 +335,15 @@ namespace AgentScreenGuard
 
         IntPtr Keyboard(int code, IntPtr wParam, IntPtr lParam)
         {
-            if (code < 0 || (Marshal.ReadInt32(lParam, 8) & 0x10) != 0) return Native.CallNextHookEx(keyboard, code, wParam, lParam);
+            if (code < 0) return Native.CallNextHookEx(keyboard, code, wParam, lParam);
             int key = Marshal.ReadInt32(lParam);
             int message = wParam.ToInt32();
+            if ((Marshal.ReadInt32(lParam, 8) & 0x10) != 0)
+            {
+                // The initial snapshot includes keys held by a remote session.
+                if (message == 0x0101 || message == 0x0105) keysHeldBeforeCover.Remove(key);
+                return Native.CallNextHookEx(keyboard, code, wParam, lParam);
+            }
             if (keysHeldBeforeCover.Contains(key))
             {
                 if (message == 0x0101 || message == 0x0105)
