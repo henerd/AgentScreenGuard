@@ -19,6 +19,11 @@ namespace AgentScreenGuard
         static void Main(string[] args)
         {
             EmbeddedLibraries.Initialize();
+            if (args.Length > 0 && args[0] == "--input-guard")
+            {
+                InputGuard.RunCompanion(args);
+                return;
+            }
             if (args.Length == 2 && args[0] == "--enable-emergency-firewall")
             {
                 EmergencyFirewall.Enable(args[1]);
@@ -253,6 +258,8 @@ namespace AgentScreenGuard
         internal Action<int> Key;
         internal Action Lock;
         internal Action<Point> Click;
+        internal Action InputFault;
+        internal int InputSession;
         readonly Queue<Action> pending = new Queue<Action>();
         internal CommandWindow() { CreateHandle(new CreateParams { Caption = "AgentScreenGuard.Commands", Parent = new IntPtr(-3) }); }
         internal void Enqueue(Action action)
@@ -262,9 +269,11 @@ namespace AgentScreenGuard
         }
         protected override void WndProc(ref Message message)
         {
-            if (message.Msg == 0x8001 && Key != null) Key(message.WParam.ToInt32());
+            if (message.Msg == 0x8001 && message.LParam.ToInt32() == InputSession && Key != null) Key(message.WParam.ToInt32());
             if (message.Msg == 0x0312 && Lock != null) Lock();
-            if (message.Msg == 0x8003 && Click != null) Click(new Point(message.WParam.ToInt32(), message.LParam.ToInt32()));
+            if (message.Msg == 0x8003 && message.LParam.ToInt32() == InputSession && Click != null)
+                Click(new Point(unchecked((int)message.WParam.ToInt64()), unchecked((int)(message.WParam.ToInt64() >> 32))));
+            if (message.Msg == 0x8004 && message.LParam.ToInt32() == InputSession && InputFault != null) InputFault();
             if (message.Msg == 0x8002)
             {
                 Action action;
@@ -274,118 +283,6 @@ namespace AgentScreenGuard
             base.WndProc(ref message);
         }
         public void Dispose() { DestroyHandle(); }
-    }
-
-    sealed class InputFilter : IDisposable
-    {
-        readonly Thread thread;
-        readonly ManualResetEvent ready = new ManualResetEvent(false);
-        readonly IntPtr target;
-        readonly HashSet<int> pressed = new HashSet<int>();
-        readonly HashSet<int> keysHeldBeforeCover = new HashSet<int>();
-        readonly HashSet<int> mouseButtonsHeldBeforeCover = new HashSet<int>();
-        Native.HookProc keyboardProc, mouseProc;
-        IntPtr keyboard, mouse;
-        uint threadId;
-        Exception failure;
-
-        internal InputFilter(IntPtr target)
-        {
-            this.target = target;
-            thread = new Thread(Run) { IsBackground = true, Name = "현장 입력 차단" };
-            thread.Start();
-            ready.WaitOne();
-            if (failure != null) { thread.Join(); ready.Dispose(); throw failure; }
-        }
-
-        void Run()
-        {
-            try
-            {
-                threadId = Native.GetCurrentThreadId();
-                Native.Message message;
-                Native.PeekMessage(out message, IntPtr.Zero, 0, 0, 0);
-                keyboardProc = Keyboard;
-                mouseProc = Mouse;
-                var module = Native.GetModuleHandle(null);
-                keyboard = Native.SetWindowsHookEx(13, keyboardProc, module, 0);
-                mouse = Native.SetWindowsHookEx(14, mouseProc, module, 0);
-                if (keyboard == IntPtr.Zero || mouse == IntPtr.Zero) throw new Win32Exception(Marshal.GetLastWin32Error(), "현장 입력 차단을 시작하지 못했습니다.");
-                // Balance input already delivered to Windows before installing the hooks.
-                // This snapshot never delays or cancels covering the screen.
-                for (int key = 1; key < 255; key++)
-                {
-                    if (Native.GetAsyncKeyState(key) >= 0) continue;
-                    if (key == 1 || key == 2 || key == 4 || key == 5 || key == 6)
-                        mouseButtonsHeldBeforeCover.Add(key);
-                    else keysHeldBeforeCover.Add(key);
-                }
-                ready.Set();
-                while (Native.GetMessage(out message, IntPtr.Zero, 0, 0) > 0)
-                { Native.TranslateMessage(ref message); Native.DispatchMessage(ref message); }
-            }
-            catch (Exception error) { failure = error; }
-            finally
-            {
-                if (keyboard != IntPtr.Zero) Native.UnhookWindowsHookEx(keyboard);
-                if (mouse != IntPtr.Zero) Native.UnhookWindowsHookEx(mouse);
-                ready.Set();
-            }
-        }
-
-        IntPtr Keyboard(int code, IntPtr wParam, IntPtr lParam)
-        {
-            if (code < 0) return Native.CallNextHookEx(keyboard, code, wParam, lParam);
-            int key = Marshal.ReadInt32(lParam);
-            int message = wParam.ToInt32();
-            if ((Marshal.ReadInt32(lParam, 8) & 0x10) != 0)
-            {
-                // The initial snapshot includes keys held by a remote session.
-                if (message == 0x0101 || message == 0x0105) keysHeldBeforeCover.Remove(key);
-                return Native.CallNextHookEx(keyboard, code, wParam, lParam);
-            }
-            if (keysHeldBeforeCover.Contains(key))
-            {
-                if (message == 0x0101 || message == 0x0105)
-                {
-                    keysHeldBeforeCover.Remove(key);
-                    return Native.CallNextHookEx(keyboard, code, wParam, lParam);
-                }
-                return new IntPtr(1);
-            }
-            if (message == 0x0100 || message == 0x0104)
-            {
-                if (pressed.Add(key) && key != 13) Native.PostMessage(target, 0x8001, new IntPtr(key), IntPtr.Zero);
-            }
-            else if (pressed.Remove(key) && key == 13) Native.PostMessage(target, 0x8001, new IntPtr(key), IntPtr.Zero);
-            return new IntPtr(1);
-        }
-
-        IntPtr Mouse(int code, IntPtr wParam, IntPtr lParam)
-        {
-            if (code < 0 || (Marshal.ReadInt32(lParam, 12) & 1) != 0) return Native.CallNextHookEx(mouse, code, wParam, lParam);
-            if (wParam.ToInt32() == 0x0200) return Native.CallNextHookEx(mouse, code, wParam, lParam);
-            int releasedButton = 0;
-            switch (wParam.ToInt32())
-            {
-                case 0x0202: releasedButton = 1; break;
-                case 0x0205: releasedButton = 2; break;
-                case 0x0208: releasedButton = 4; break;
-                case 0x020C: releasedButton = (Marshal.ReadInt32(lParam, 8) >> 16) == 1 ? 5 : 6; break;
-            }
-            if (mouseButtonsHeldBeforeCover.Remove(releasedButton))
-                return Native.CallNextHookEx(mouse, code, wParam, lParam);
-            if (wParam.ToInt32() == 0x0202)
-                Native.PostMessage(target, 0x8003, new IntPtr(Marshal.ReadInt32(lParam)), new IntPtr(Marshal.ReadInt32(lParam, 4)));
-            return new IntPtr(1);
-        }
-
-        public void Dispose()
-        {
-            Native.PostThreadMessage(threadId, 0x0012, IntPtr.Zero, IntPtr.Zero);
-            thread.Join();
-            ready.Dispose();
-        }
     }
 
     sealed class GuardContext : ApplicationContext
@@ -399,6 +296,7 @@ namespace AgentScreenGuard
         readonly StartupRegistration startup = new StartupRegistration(Application.ExecutablePath);
         PinStore pin;
         InputFilter filter;
+        InputGuard inputGuard;
         Form activeDialog;
         bool verifying, disposed, settingsOpen, updating;
         DateTime retryAfter;
@@ -416,6 +314,13 @@ namespace AgentScreenGuard
             commands.Key = OnPhysicalKey;
             commands.Lock = RequestCover;
             commands.Click = OnPhysicalClick;
+            commands.InputFault = delegate
+            {
+                if (!IsCovered) return;
+                digits.Clear();
+                verifying = false;
+                RefreshStatus();
+            };
             var menu = new ContextMenuStrip();
             versionItem = new ToolStripMenuItem("버전 " + AppInfo.Version) { Enabled = false };
             startupItem = new ToolStripMenuItem("윈도우 시작 시 자동 실행") { CheckOnClick = true, Checked = !test && startup.Enabled };
@@ -432,6 +337,8 @@ namespace AgentScreenGuard
             timer.Tick += Tick;
             timer.Start();
             SystemEvents.DisplaySettingsChanged += DisplaysChanged;
+            SystemEvents.SessionSwitch += SessionChanged;
+            SystemEvents.PowerModeChanged += PowerChanged;
             if (!test)
             {
                 if (!Native.RegisterHotKey(commands.Handle, 1, 0x4003, (uint)Keys.L))
@@ -560,7 +467,8 @@ namespace AgentScreenGuard
             catch (Exception error)
             {
                 Uncover();
-                MessageBox.Show(error.Message, "화면 가리기 실패", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                if (!InputGuard.LockDesktop())
+                    MessageBox.Show(error.Message + "\nWindows 잠금도 시작하지 못했습니다. Win+L로 직접 잠가 주세요.", "화면 가리기 실패", MessageBoxButtons.OK, MessageBoxIcon.Error);
             }
         }
 
@@ -575,12 +483,15 @@ namespace AgentScreenGuard
         {
             view = CurtainView.Clock;
             failureMessage = "";
-            filter = new InputFilter(commands.Handle);
+            commands.InputSession = commands.InputSession == Int32.MaxValue ? 1 : commands.InputSession + 1;
+            filter = new InputFilter(commands.Handle, commands.InputSession);
             try
             {
+                inputGuard = new InputGuard(filter, commands.Handle, commands.InputSession);
                 RebuildCurtains();
                 Native.SetThreadExecutionState(0x80000003);
                 SetMenuEnabled(false);
+                inputGuard.Start();
             }
             catch { Uncover(); throw; }
         }
@@ -614,7 +525,13 @@ namespace AgentScreenGuard
             {
                 if (!IsCovered) return;
                 try { RebuildCurtains(); }
-                catch { Native.LockWorkStation(); Uncover(); }
+                catch
+                {
+                    // LockWorkStation is asynchronous. Keep the surviving barriers until SessionLock.
+                    if (inputGuard != null) inputGuard.RequireWindowsLock();
+                    digits.Clear();
+                    RefreshStatus();
+                }
             });
         }
 
@@ -626,9 +543,27 @@ namespace AgentScreenGuard
             RefreshStatus();
         }
 
+        void SessionChanged(object sender, SessionSwitchEventArgs e)
+        {
+            int lockedSession = commands.InputSession;
+            if (e.Reason == SessionSwitchReason.SessionLock)
+                commands.Enqueue(delegate { if (IsCovered && commands.InputSession == lockedSession) Uncover(); });
+            else if (e.Reason == SessionSwitchReason.ConsoleDisconnect || e.Reason == SessionSwitchReason.RemoteDisconnect)
+            {
+                var guard = inputGuard;
+                if (guard != null) guard.RequireWindowsLock();
+            }
+        }
+
+        void PowerChanged(object sender, PowerModeChangedEventArgs e)
+        {
+            var guard = inputGuard;
+            if (guard != null && e.Mode == PowerModes.Suspend) guard.RequireWindowsLock();
+        }
+
         void OnPhysicalClick(Point point)
         {
-            if (!IsCovered || verifying) return;
+            if (!IsCovered || verifying || inputGuard != null && inputGuard.Faulted) return;
             foreach (var curtain in curtains)
             {
                 if (!curtain.ShowsInterface || !curtain.Bounds.Contains(point)) continue;
@@ -641,7 +576,7 @@ namespace AgentScreenGuard
 
         async void OnPhysicalKey(int key)
         {
-            if (!IsCovered || verifying) return;
+            if (!IsCovered || verifying || inputGuard != null && inputGuard.Faulted) return;
             if (key == 112)
             {
                 SelectView(view == CurtainView.Recovery ? CurtainView.Pin : CurtainView.Recovery);
@@ -666,13 +601,15 @@ namespace AgentScreenGuard
             else if (key == 13 && digits.Length > 0)
             {
                 bool recovering = view == CurtainView.Recovery;
+                int verificationSession = commands.InputSession;
                 string candidate = digits.ToString();
                 digits.Clear();
                 verifying = true;
                 RefreshStatus();
                 bool matches = await Task.Run(() => recovering ? pin.MatchesRecovery(candidate) : pin.Matches(candidate));
-                if (disposed) return;
+                if (disposed || verificationSession != commands.InputSession) return;
                 verifying = false;
+                if (!IsCovered || inputGuard != null && inputGuard.Faulted) return;
                 if (matches)
                 {
                     failures = 0;
@@ -692,9 +629,10 @@ namespace AgentScreenGuard
         void RefreshStatus()
         {
             var now = DateTime.UtcNow;
-            bool inputReady = view != CurtainView.Clock && !verifying && now >= retryAfter;
+            bool inputFault = inputGuard != null && inputGuard.Faulted;
+            bool inputReady = !inputFault && view != CurtainView.Clock && !verifying && now >= retryAfter;
             bool caretVisible = inputReady && (now - caretResetUtc).TotalMilliseconds % 1000 < 500;
-            string status = verifying ? "확인 중..." : now < retryAfter
+            string status = inputFault ? "입력 보호 오류 · Windows 잠금으로 전환 중입니다." : verifying ? "확인 중..." : now < retryAfter
                 ? failureMessage + " " + Math.Ceiling((retryAfter - now).TotalSeconds) + "초 후 다시 입력하세요."
                 : view == CurtainView.Recovery ? pin.HasRecovery ? "보관한 복구 코드 20자리를 입력하세요." : "복구 코드가 없습니다. Ctrl+Alt+Del → 작업 관리자에서 앱을 종료하세요."
                 : view == CurtainView.Pin ? "PIN 입력 후 Enter를 누르세요." : "";
@@ -716,10 +654,14 @@ namespace AgentScreenGuard
 
         internal void Uncover()
         {
+            // Invalidate queued messages from both hook processes before releasing either one.
+            commands.InputSession = commands.InputSession == Int32.MaxValue ? 1 : commands.InputSession + 1;
+            if (inputGuard != null) { inputGuard.Dispose(); inputGuard = null; }
             foreach (var curtain in curtains) curtain.Dispose();
             curtains.Clear();
             if (filter != null) { filter.Dispose(); filter = null; }
             digits.Clear();
+            verifying = false;
             Native.SetThreadExecutionState(0x80000000);
             SetMenuEnabled(true);
         }
@@ -731,6 +673,8 @@ namespace AgentScreenGuard
                 disposed = true;
                 timer.Dispose();
                 SystemEvents.DisplaySettingsChanged -= DisplaysChanged;
+                SystemEvents.SessionSwitch -= SessionChanged;
+                SystemEvents.PowerModeChanged -= PowerChanged;
                 Uncover();
                 Native.UnregisterHotKey(commands.Handle, 1);
                 tray.Dispose();

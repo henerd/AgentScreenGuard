@@ -1,0 +1,29 @@
+name: 입력 보호 비간섭 검사
+
+on:
+  push:
+    branches: ['codex/**']
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  input-state:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - name: 본체와 검증 도구 빌드
+        shell: pwsh
+        run: |
+          ./build.ps1
+          ./verify/build.ps1
+      - name: 전역 입력을 사용하지 않는 검사
+        shell: pwsh
+        run: |
+          $check = Start-Process ./verify/SmokeTest.exe -ArgumentList '--input-state-only' -WindowStyle Hidden -Wait -PassThru
+          Get-Content ./verify/input-state-verification.log
+          if ($check.ExitCode -ne 0) { throw '입력 보호 비간섭 검사 실패' }
+          $metadata = Start-Process ./verify/SmokeTest.exe -ArgumentList '--metadata-only' -WindowStyle Hidden -Wait -PassThru
+          Get-Content ./verify/metadata-verification.log
+          if ($metadata.ExitCode -ne 0) { throw '메타데이터 검사 실패' }

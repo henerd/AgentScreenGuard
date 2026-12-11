@@ -29,6 +29,10 @@ namespace AgentScreenGuard
 
         static void Run(string[] args)
         {
+            if (args.Length > 0 && args[0] == "--input-guard") { InputGuard.RunCompanion(args); return; }
+            if (args.Length == 2 && args[0] == "--input-lifecycle-fixture") { InputProtectionTests.RunLifecycleFixture(args[1]); return; }
+            if (args.Contains("--input-safety-only")) { InputProtectionTests.Run(); return; }
+            if (args.Contains("--input-state-only")) { InputStateTests.Run(); return; }
             if (args.Contains("--emergency-fixture")) { System.Threading.Thread.Sleep(60000); return; }
             if (args.Contains("--emergency-only")) { Log = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "emergency-verification.log"); CheckEmergency(); return; }
             if (args.Length == 2 && args[0] == "--update-install")
@@ -200,26 +204,13 @@ namespace AgentScreenGuard
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
             byte[] heldKeys = { 0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0x87 };
-            var marker = new UIntPtr(0x53475244);
+            var marker = new UIntPtr((ulong)InputNative.PhysicalTestMarker);
             using (var fixture = new TrayDialog { Text = "Screen Guard · 키 해제 검증", ClientSize = new Size(460, 140) })
             using (var app = new GuardContext(new PinStore("9437"), true))
             using (var timer = new Timer { Interval = 200 })
             {
                 fixture.Controls.Add(new Label { Text = "Ctrl · Alt · Shift 해제 후 Windows 키 상태를 검사합니다.", Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleCenter });
-                IntPtr bridgeHandle = IntPtr.Zero;
-                object filter = null;
-                var keyboardCallback = typeof(InputFilter).GetMethod("Keyboard", BindingFlags.Instance | BindingFlags.NonPublic);
-                // Only marked test events exercise the physical-input hook path.
-                // Production still permits injected input for ongoing AI work.
-                Native.HookProc bridge = delegate(int code, IntPtr message, IntPtr data)
-                {
-                    if (code < 0 || Marshal.ReadIntPtr(data, 16) != new IntPtr((long)marker.ToUInt64()))
-                        return (IntPtr)keyboardCallback.Invoke(filter, new object[] { code, message, data });
-                    int flags = Marshal.ReadInt32(data, 8);
-                    Marshal.WriteInt32(data, 8, flags & ~0x12);
-                    try { return (IntPtr)keyboardCallback.Invoke(filter, new object[] { code, message, data }); }
-                    finally { Marshal.WriteInt32(data, 8, flags); }
-                };
+                // The verification build recognizes marked physical-format events in the actual hook threads.
                 int stage = 0;
                 var started = DateTime.UtcNow;
                 timer.Tick += delegate
@@ -237,12 +228,6 @@ namespace AgentScreenGuard
                         Record("좌우 Alt Ctrl Shift 및 일반 키 눌림 재현", heldKeys.All(key => GetAsyncKeyState(key) < 0));
                         app.RequestCover();
                         Record("키를 누른 채 즉시 잠금", app.IsCovered);
-                        filter = typeof(GuardContext).GetField("filter", BindingFlags.Instance | BindingFlags.NonPublic).GetValue(app);
-                        var keyboardHandle = typeof(InputFilter).GetField("keyboard", BindingFlags.Instance | BindingFlags.NonPublic);
-                        Record("실제 훅 콜백을 검증 스레드에 연결", Native.UnhookWindowsHookEx((IntPtr)keyboardHandle.GetValue(filter)));
-                        keyboardHandle.SetValue(filter, IntPtr.Zero);
-                        bridgeHandle = Native.SetWindowsHookEx(13, bridge, Native.GetModuleHandle(null), 0);
-                        Record("검증 입력 경로 준비", bridgeHandle != IntPtr.Zero);
                         foreach (byte key in heldKeys.Reverse()) keybd_event(key, 0, (key == 0xA3 || key == 0xA5 ? 1u : 0u) | 2u, marker);
                         stage = 2;
                     }
@@ -269,8 +254,6 @@ namespace AgentScreenGuard
                     }
                     else
                     {
-                        Native.UnhookWindowsHookEx(bridgeHandle);
-                        bridgeHandle = IntPtr.Zero;
                         app.Uncover();
                         Record("잠금 해제 후 Alt Ctrl Shift 눌림 상태 없음", heldKeys.All(key => GetAsyncKeyState(key) >= 0));
                         timer.Stop();
@@ -287,10 +270,8 @@ namespace AgentScreenGuard
                 finally
                 {
                     timer.Stop();
-                    if (bridgeHandle != IntPtr.Zero) Native.UnhookWindowsHookEx(bridgeHandle);
                     foreach (byte key in heldKeys.Reverse()) keybd_event(key, 0, (key == 0xA3 || key == 0xA5 ? 1u : 0u) | 2u, UIntPtr.Zero);
                     app.Uncover();
-                    GC.KeepAlive(bridge);
                 }
             }
         }
